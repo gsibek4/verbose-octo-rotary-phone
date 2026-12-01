@@ -1,0 +1,91 @@
+name: Audit v3 knife mesh
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TOOLS_SHA256: 'a32aef05e960a6b2836535f20599d73deff22ce4979fbede2ba810fbae9024ec'
+      PYTHONUTF8: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Checkout repository tools
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+
+      - name: Check runner and create scratch directories
+        shell: pwsh
+        run: |
+          $ram = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+          Write-Host ('RAM: {0:N2} GiB' -f ($ram / 1GB))
+          if ($ram -lt 7GB) { throw 'Runner has less than 7 GiB RAM' }
+          New-Item -ItemType Directory -Force tooling, work/baseline, work/v3, out/baseline, out/v3 | Out-Null
+
+      - name: Verify diagnostic source package
+        shell: pwsh
+        run: |
+          if (!(Test-Path -LiteralPath '.\kontra-mesh-audit-tools.zip')) { throw 'Upload kontra-mesh-audit-tools.zip to the repository root' }
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath '.\kontra-mesh-audit-tools.zip').Hash.ToLowerInvariant()
+          if ($actual -ne $env:TOOLS_SHA256) { throw 'Diagnostic tools checksum mismatch' }
+          Expand-Archive -LiteralPath '.\kontra-mesh-audit-tools.zip' -DestinationPath tooling
+
+      - name: Download original and reported v3 APKs
+        shell: pwsh
+        run: |
+          gh release download inputs --pattern '*.apk' --dir work/baseline
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download baseline APK from this repository inputs release' }
+          $baseline = @(Get-ChildItem -LiteralPath work/baseline -Filter '*.apk' -File)
+          if ($baseline.Count -ne 1) { throw 'Expected exactly one baseline APK in inputs release' }
+          gh release download dhis --repo gsibek4/effective-spork --pattern '*.apk' --dir work/v3
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the public v3 APK from effective-spork release dhis' }
+          $test = @(Get-ChildItem -LiteralPath work/v3 -Filter '*.apk' -File)
+          if ($test.Count -ne 1) { throw 'Expected exactly one APK in effective-spork release dhis' }
+          Write-Host ('Baseline bytes: {0}' -f $baseline[0].Length)
+          Write-Host ('V3 bytes: {0}' -f $test[0].Length)
+          python -m pip install --only-binary=:all: lz4==4.4.4
+          if ($LASTEXITCODE -ne 0) { throw 'LZ4 installation failed' }
+
+      - name: Run synthetic regression tests
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tooling -p 'test_*.py' -v
+          if ($LASTEXITCODE -ne 0) { throw 'Synthetic regression tests failed' }
+
+      - name: Audit both APK Mesh slots without modification
+        shell: pwsh
+        run: |
+          $baseline = @(Get-ChildItem -LiteralPath work/baseline -Filter '*.apk' -File)[0]
+          $test = @(Get-ChildItem -LiteralPath work/v3 -Filter '*.apk' -File)[0]
+          python tooling/audit_mesh.py --apk $baseline.FullName --work work/audit-baseline --out out/baseline
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline mesh audit failed' }
+          python tooling/audit_mesh.py --apk $test.FullName --work work/audit-v3 --out out/v3
+          if ($LASTEXITCODE -ne 0) { throw 'V3 mesh audit failed' }
+          python -c "import json;from pathlib import Path; a=json.loads(Path('out/baseline/mesh-audit.json').read_text());b=json.loads(Path('out/v3/mesh-audit.json').read_text());result={'baseline_apk':a['source_apk'],'v3_apk':b['source_apk'],'baseline_slot_sha256':a['slot_sha256'],'v3_slot_sha256':b['slot_sha256'],'baseline_mesh':a['mesh_statistics'],'v3_mesh':b['mesh_statistics'],'v3_offline_tested_by_this_workflow':False};Path('out/comparison.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))"
+          if ($LASTEXITCODE -ne 0) { throw 'Mesh comparison report failed' }
+
+      - name: Upload compact read-only audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kontra-v3-mesh-audit-${{ github.run_number }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            out/**/*.json
+            out/**/*.obj
+            out/**/*error.txt
